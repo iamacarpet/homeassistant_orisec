@@ -8,26 +8,30 @@ The protocol operates over UDP with two transport modes:
 
 ### Local LAN (Direct)
 
-- **Port:** 20202
+- **Port:** `20202` (default; note that some CP20 panels on newer firmware have been observed communicating on UDP `10101` or refusing `20202`)
 - **Encryption:** None — raw binary packets
 - **Addressing:** Direct to panel IP on the local network
-- **Latency:** Typically < 10ms
+- **Latency:** Typically < 10ms on newer panels, though some CP20 / CM2 Wi-Fi combinations can take 1.3–4.3 seconds to respond to authentication
 - **Push notifications:** Not available; clients must poll
 
-This is the preferred mode for home automation integrations. The panel listens for UDP datagrams on port 20202 and responds to the same source address.
+This is the preferred mode for home automation integrations. The panel listens for UDP datagrams on its local port and responds to the same source address.
+
+> **Session exclusivity note:** Many CM2 modules appear to permit only a single active session at a time. Continuous local polling can cause the official ControlPlus2 mobile app to report the panel as offline until local polling stops.
 
 ### Cloud Relay
 
-- **Port:** 15000
+- **Port:** `15000`
 - **Servers:** Round-robin across multiple relay hosts:
   - `UKDC1.fireandsecurityapps.co.uk`
   - `UKDC2.fireandsecurityapps.co.uk`
   - `orisec.hopto.org`
   - `orisec2.hopto.org`
 - **Encryption:** XOR-based stream cipher (see [Cloud Relay Protocol](#cloud-relay-protocol))
-- **Authentication:** Requires serial number + authorisation key
+- **Authentication:** Requires the 16-character panel serial number, plus an optional authorisation key (only if an Authorisation Code is configured on the panel/CM2)
 
-The cloud relay acts as a NAT traversal service: the mobile app sends UDP packets to the relay server, which forwards them to the panel (which maintains a persistent connection to the server).
+The cloud relay acts as a NAT traversal service: the client sends UDP packets to the relay server, which forwards them to the panel (which maintains an outbound connection to the server).
+
+> **Note on cloud relay usage:** This integration intentionally uses **local LAN UDP only** and does not implement cloud relay polling. Orisec's terms and conditions for third-party access to their cloud relay infrastructure are unclear, and long-term, persistent polling via the cloud relays could risk rate-limiting or having a unit blocked. The cloud protocol details below are documented for reference only.
 
 ---
 
@@ -120,9 +124,20 @@ CMD 6, start=1, item_size=0, data_len=0  → Output control accepted
 
 ## CRC16
 
-The protocol uses a CRC16 lookup table with initial value `0xFFFF`.
+The protocol uses a standard **CRC-16/CCITT (XMODEM)** lookup table (polynomial `0x1021`, MSB-first table generation) with initial value `0xFFFF`.
 
 ```python
+def make_crc16_table():
+    table = []
+    for i in range(256):
+        c = i << 8
+        for _ in range(8):
+            c = ((c << 1) ^ 0x1021) & 0xFFFF if (c & 0x8000) else (c << 1) & 0xFFFF
+        table.append(c)
+    return table
+
+CRC16_TABLE = make_crc16_table()
+
 def calc_crc16(data, count):
     crc = 0xFFFF
     for i in range(count):
@@ -130,9 +145,9 @@ def calc_crc16(data, count):
     return crc & 0xFFFF
 ```
 
-The CRC is computed over all bytes from offset 0 to `total_length - 2`, and stored in the final 2 bytes of the packet.
+The CRC is computed over all bytes from offset 0 to `total_length - 2`, and stored in the final 2 bytes of the packet (little-endian).
 
-The full 256-entry CRC16 table is provided in `const.py`.
+The precomputed 256-entry `CRC16_TABLE` is also provided directly in [`custom_components/orisec/const.py`](../custom_components/orisec/const.py).
 
 ---
 
@@ -142,29 +157,29 @@ The full 256-entry CRC16 table is provided in `const.py`.
 
 | CMD | Name | Direction | Description |
 |-----|------|-----------|-------------|
-| 1   | Password | Req/Resp | Login. Data = ASCII password bytes. Empty response = success. |
+| 1   | Password | Req/Resp | Login. Data = ASCII password bytes. Empty response (`data_len=0`) = success. |
 | 2   | Panel Info | Req/Resp | Returns panel type, version, variant. |
 | 3   | Panel State | Req/Resp | Returns log pointer, user number, user area bitmask. |
-| 20  | System Config | Req/Resp | Returns sub-commands with panel capabilities. |
-| 99  | Error | Resp only | Error response. Data[0] = error code. |
+| 20  | System Config | Req/Resp | Returns sub-commands with panel capabilities (not supported on some older firmware). |
+| 99  | Error | Resp only | Error response. `data[0]` = error code. |
+| 65500 | Cloud Server Status | Resp only | Cloud relay status/error sub-blocks (see [Server Response Handling](#server-response-handling)). |
 
-**Error codes:**
-- `3` = Password failed
-- `5` = Command not supported
-- `65503` = Authorisation key failed (cloud only)
+**`CMD 99` error codes:**
+- `3` = **Password failed** (fatal — login rejected)
+- `5` = **Command not supported** (**non-fatal** — bytes `data[2:4]` give the LE uint16 command ID that is unsupported; e.g., if command `20` (`CMD_SYS_CONFIG`) returns error `5` on older firmware such as CP20 v04.01, fall back to `part_arm_mask = 7` and continue the session rather than aborting login)
 
 ### System Config Sub-Commands (CMD 20)
 
-The CMD 20 response contains nested TLV blocks:
+The CMD 20 response contains nested TLV blocks (`[tag (1B), len (1B), value (len B)]`):
 
 | Sub-CMD | Description |
 |---------|-------------|
-| 65 | Max areas (1 byte) |
-| 80 | Part arm text count |
-| 83 | Panel serial number (ASCII, null-terminated) |
+| 65 | Max areas (1 byte) + area count + quick arm-state bytes |
+| 80 | Part arm text count + null-terminated part-arm strings |
+| 83 | Panel serial number (ASCII) |
 | 85 | Panel UID (raw bytes) |
-| 86 | [max_remote_outputs, max_cameras, part_arm_mask] |
-| 90 | Max zones (1 byte) |
+| 86 | `[max_remote_outputs, max_cameras, part_arm_mask, instant_arming_disabled (2B LE, optional)]` |
+| 90 | Max zones (1 byte) + zone count + 4-byte per-zone records (`[idx, type, flags, area_mask]`) |
 
 ### Status Queries
 
@@ -193,21 +208,23 @@ The CMD 20 response contains nested TLV blocks:
 | CMD | Name | Item Size | Description |
 |-----|------|-----------|-------------|
 | 10110 | Zone Status | 2 bytes/zone | Bit 0 = active/open, Bit 1 = tamper |
-| 10120 | Zone Timers | 2 bytes/zone | Seconds since last activity |
+| 10120 | Zone Timers | 2 bytes/zone | Seconds since last activity (batch ≤ 100 when > 60 zones) |
 | 10160 | Zone Status 2 | Variable | Extended zone status |
-| 10320 | System Output State | 1 byte/index | 65-byte array, each byte is area bitmask |
+| 10320 | System Output State | 1 byte/index | 65–97 byte array, each byte is area bitmask |
 | 10340 | Remote Output State | 1 byte/output | 0 = off, non-zero = on |
+| 10610 | Zone Notifications | 1 byte/zone | Zone notification enable state |
+| 11140 | Activity Trace | 5 bytes/entry | Up to 250 recent activity entries (read in batches of 50). Byte 0 = zone/item ID; bytes 1–4 = packed timestamp (`sec = b1 & 0x3F`, `min = ((b1 >> 6) & 3) | ((b2 & 0xF) << 2)`, `month = (b2 >> 4) & 0xF`, `hour = b3 & 0x1F`, `day = ((b3 >> 5) & 7) | ((b4 & 3) << 3)`, `year = 2000 + (b4 >> 2)`). |
 
 ### Control Commands
 
 | CMD | Name | Data Format | Description |
 |-----|------|-------------|-------------|
-| 6   | Control Output | `[id_lo, id_hi, new_state, action]` | Toggle remote output |
+| 6   | Control Output | `[id_lo, id_hi, new_state, action]` | Toggle remote output (`action=2`), zone omit (`action=3`), etc. |
 | 9   | LCD | - | Request LCD display data |
 | 10  | Keypad Char | ASCII bytes | Send characters to keypad |
 | 11  | Keypress | `[key_code, area_lo, area_mid, area_hi]` | Send arm/disarm command |
 | 12  | Event Log | - | Request event log entries |
-| 23  | Fog Control | `[status_lo, status_hi, timer, mode]` | Fog device control |
+| 23  | Fog Control | `[status_lo, status_hi, timer, mode]` | Fog device control / status |
 
 ---
 
@@ -244,16 +261,32 @@ The system output state (CMD 10320) is a 65+ byte array where each byte is a **b
 | 22 | Alert | System alert |
 | 23 | Bypass | Zones bypassed |
 | 31 | Battery Fault | Battery fault detected |
+| 32 | Box Tamper Fault | Panel lid/box tamper |
+| 33 | Aux Tamper Fault | Auxiliary tamper fault |
+| 34 | Bell Tamper Open | External sounder tamper |
+| 35 | Engineer On-Site | Panel currently in engineer mode |
+| 39 | System Low Volts | System supply voltage low |
 | 40 | **In Exit** | Exit timer running (arming) |
 | 41 | **In Entry** | Entry timer running |
 | 42 | In 2nd Entry | Second entry timer |
 | 43 | **In Alarm** | Currently in alarm state |
 | 48 | Call Engineer | Engineer visit required |
+| 49 | Device Fault | Peripheral/network device fault |
+| 50 | Service Required | Service timer expired |
 | 57 | **Panel AC On** | AC mains power present |
 | 59 | Arming Failed | Last arm attempt failed |
 | 61 | **Part Arm 1** | Part arm mode 1 (Stay 1) active |
 | 62 | **Part Arm 2** | Part arm mode 2 (Stay 2) active |
 | 63 | **Part Arm 3** | Part arm mode 3 (Stay 3) active |
+| 66 | Coms Fault | Communications module fault |
+| 71 | Code Tamper | Too many invalid code attempts |
+| 73–75 | Fuse Faults | 73 = Aux Fuse, 74 = Bell Fuse, 75 = Net Fuse |
+| 79–82 | Peripheral Faults | 79 = Bell Fault, 80 = Expander Fault, 81 = Expander Tamper, 82 = Keypad Tamper |
+| 83 | Chime Enabled | Chime active |
+| 85–86 | Environmental | 85 = Flood, 86 = Carbon Monoxide |
+| 91 | General Fault | General panel fault |
+| 94 | Full Armed | Area is full-armed |
+| 96 | Alarm Sounding | Alarm currently sounding |
 
 ### Alarm State Derivation
 
@@ -362,9 +395,12 @@ A typical session follows these stages:
 
 ### Stage 1: Login
 ```
-Send: [CMD 1 (password)] + [CMD 2 (panel info)] + [CMD 3 (state)] + [CMD 20 (config)]
+Send: [CMD 1 (password)] + [CMD 2 (panel info)] + [CMD 3 (state)]
+      + [CMD 3514 (max sys text)] + [CMD 20 (config)] + [CMD 23 (fog)]
 Recv: Access granted + panel type/version + user info + system config
 ```
+
+> **Compatibility note (CP20 / older firmware):** Some panels do not support `CMD 20` (or `CMD 23`) and return a `CMD 1` ACK alongside a `CMD 99` block with `error = 5` (*Command not supported*, with `data[2:4]` indicating the unsupported command ID). Clients must treat `CMD 99 (error 5)` as non-fatal — or send `CMD 1` on its own first before requesting `CMD 2` / `CMD 3` / `CMD 20` in a follow-up packet.
 
 ### Stage 2: Configuration
 ```
@@ -396,40 +432,25 @@ The zone names query (CMD 1120) is limited to 15 zones per request due to UDP pa
 
 ## Cloud Relay Protocol
 
-When communicating through the cloud relay, packets undergo two additional transformations:
+When communicating through the cloud relay on UDP port `15000`, **every** outbound packet (both login and all subsequent queries/commands) undergoes **two transformations in order**: **first** server wrapping (`LoadServerData`), **then** XOR encryption (`UpdateTxData`).
 
-### 1. XOR Encryption (UpdateTxData)
+### Relay Discovery & Session Flow
 
-The raw panel packet is encrypted using an XOR stream cipher:
+- A panel maintains its outbound connection to **one** of the 4 relay hosts at any given time (`UKDC1.fireandsecurityapps.co.uk`, `UKDC2.fireandsecurityapps.co.uk`, `orisec.hopto.org`, `orisec2.hopto.org`).
+- Sending to a relay host that does not currently hold the panel's connection returns `CMD 65500` with status `90` (*Invalid IP / endpoint not found*). Clients must round-robin through the relay host list on error `90` or timeout, and then keep sending all subsequent packets for the session to whichever host answers.
+- Use a single persistent UDP socket for the session (clients commonly bind local UDP port `15000`) so relay replies return to the same source port.
+- Every subsequent query/command packet in the session must still be wrapped with `LoadServerData` and encrypted with `UpdateTxData`.
 
-```
-1. Generate random seed byte (0-255)
-2. Create header: [seed, 0x09, serial_num_xor[18], crc16_of_payload[2]]
-3. XOR serial number bytes with AddInCrc(counter) stream
-4. XOR payload bytes with AddInCrc(counter) stream
-5. XOR payload again with authorisation key (repeating)
-```
+### 1. Server Wrapping (LoadServerData) — First
 
-**AddInCrc key derivation:**
-```python
-def AddInCrc(data):
-    if data == 0:
-        return 0xA5  # 165
-    return ((CRC16_TABLE[data] >> 8) + CRC16_TABLE[data]) & 0xFF
-```
-
-The resulting encrypted packet is 20 bytes longer than the original (1 seed + 1 marker + 18 serial + 2 CRC prefix).
-
-### 2. Server Wrapping (LoadServerData)
-
-The encrypted packet is wrapped with server addressing:
+The raw panel UDL packet (`panel_pkt`, trimmed to the `uint16 LE` length at bytes `0..1`) is wrapped with relay addressing:
 
 ```
 [total_length (2 LE)]
-[0x0F, auth_key_len, auth_key_bytes...]  (if auth key present)
-[0x0D, serial_len, serial_bytes...]      (server endpoint)
-[0x0B, payload_len_lo, payload_len_hi, payload...]  (panel data)
-[0xAA]  (end marker)
+[0x0F, auth_key_len, auth_key_bytes...]               (omitted if auth_key is empty)
+[0x0D, serial_len, serial_bytes...]                   (16-char ASCII panel serial number)
+[0x0B, payload_len_lo, payload_len_hi, panel_pkt...]  (raw UDL panel packet)
+[0xAA]                                                (end marker)
 ```
 
 Server command bytes:
@@ -437,22 +458,108 @@ Server command bytes:
 - `0x0D` (13) = Set endpoint (serial number)
 - `0x0F` (15) = Authorisation key
 
+**Authorisation key:** This is an **optional** user/installer-configured security code set on the panel/CM2 (and entered into the "Authorisation" field in ControlPlus2 site settings). If no authorisation code is configured on the panel, `auth_key` is empty (`""`) and the `0x0F` block is omitted.
+
+### 2. XOR Encryption (UpdateTxData) — Second
+
+The **entire output of `LoadServerData`** (`wrapped`) is encrypted using an XOR stream cipher, adding **20 bytes** of header (`len(wrapped) + 20`):
+
+```
+Offset  Size  Field
+──────  ────  ─────────────────────────────────────────────────────────────────
+0       1     seed (random byte 0..254, plaintext)
+1       1     marker = 0x09 (plaintext)
+2       16    panel serial number (ASCII, zero-padded if < 16 chars), XOR'd with stream
+18      2     CRC16 (LE uint16) of plaintext `wrapped`, ALSO XOR'd with stream
+20      N     `wrapped` payload, XOR'd with stream AND then XOR'd with auth_key
+```
+
+**Exact stream & key rules:**
+1. Pick a random `seed` in `0..254` and write `[seed, 0x09]` to `out[0..1]`.
+2. Compute `crc = calc_crc16(wrapped, len(wrapped))` over the **plaintext** `LoadServerData` packet and place it little-endian at `out[18..19]`.
+3. Initialise `counter = seed`.
+4. Loop `i` from `0` to `17` (18 bytes covering `out[2..19]` — the 16-byte serial number followed by the 2-byte CRC16):
+   - If `i < len(serial_num)`: `out[2 + i] = ord(serial_num[i]) ^ add_in_crc(counter)`
+   - Else (including `i = 16, 17` where the 2 CRC bytes sit): `out[2 + i] ^= add_in_crc(counter)`
+   - Increment `counter = (counter + 1) & 0xFF` (wraps `255 → 0`).
+5. **Without resetting `counter`**, loop `j` from `0` to `len(wrapped) - 1`:
+   - `out[20 + j] = wrapped[j] ^ add_in_crc(counter)`
+   - Increment `counter = (counter + 1) & 0xFF`.
+6. If `auth_key` is non-empty, XOR **in-place on top of the Step 5 output** (payload bytes `out[20..]` only — not the 20-byte header):
+   - `out[20 + k] ^= ord(auth_key[k % len(auth_key)])`
+
+**Reference Python implementation:**
+```python
+import random
+import struct
+
+def add_in_crc(counter: int) -> int:
+    if counter == 0:
+        return 0xA5  # 165
+    return ((CRC16_TABLE[counter] >> 8) + CRC16_TABLE[counter]) & 0xFF
+
+def load_server_data(panel_pkt: bytes, serial_num: str, auth_key: str = "") -> bytes:
+    pkt_len = struct.unpack_from("<H", panel_pkt, 0)[0]
+    body = bytearray()
+    if auth_key:
+        ak = auth_key.encode("ascii")
+        body += bytes([0x0F, len(ak)]) + ak
+    sn = serial_num.encode("ascii")
+    body += bytes([0x0D, len(sn)]) + sn
+    body += bytes([0x0B]) + struct.pack("<H", pkt_len) + panel_pkt[:pkt_len]
+    body += bytes([0xAA])
+    total_len = 2 + len(body)
+    return struct.pack("<H", total_len) + bytes(body)
+
+def update_tx_data(wrapped: bytes, serial_num: str, auth_key: str = "") -> bytes:
+    seed = random.randint(0, 254)
+    out = bytearray(len(wrapped) + 20)
+    out[0] = seed
+    out[1] = 0x09
+
+    crc = calc_crc16(wrapped, len(wrapped))
+    out[18] = crc & 0xFF
+    out[19] = (crc >> 8) & 0xFF
+
+    sn = serial_num.encode("ascii")
+    counter = seed
+    for i in range(18):
+        if i < len(sn):
+            out[2 + i] = sn[i] ^ add_in_crc(counter)
+        else:
+            out[2 + i] ^= add_in_crc(counter)
+        counter = (counter + 1) & 0xFF
+
+    for j, b in enumerate(wrapped):
+        out[20 + j] = b ^ add_in_crc(counter)
+        counter = (counter + 1) & 0xFF
+
+    if auth_key:
+        ak = auth_key.encode("ascii")
+        for k in range(len(wrapped)):
+            out[20 + k] ^= ak[k % len(ak)]
+
+    return bytes(out)
+```
+
+> **Fallback note:** If the relay responds with error `92` (*Authorisation key failed*), clients may retry `update_tx_data` with `auth_key=""` while still including `0x0F` in `load_server_data`.
+
 ### Server Response Handling
 
-Server responses may contain additional framing:
-- `90` = Invalid IP / endpoint not found
+Responses from the cloud relay are returned as **unencrypted** standard UDL response packets (no `UpdateTxData` decryption or server unwrapping is required).
+
+Relay-specific status/error messages arrive as a `CMD 65500` block containing `[code (1B), len (1B), data (len B)]` entries:
+- `90` = Invalid IP / endpoint not found (panel offline on relay)
 - `91` = Authorisation failed
 - `92` = Authorisation key failed
 - `34` = Logo details response
-
-The actual panel response is extracted from the server wrapper before being processed by `ProcessRxBuff`.
 
 ---
 
 ## Practical Notes
 
 - **UDP packet size:** Keep request packets under ~200 bytes. The panel allocates a 200-byte buffer for requests.
-- **Response timing:** The panel typically responds within 10–50ms on LAN. Allow 3–5 seconds timeout for reliability.
+- **Response timing:** The panel typically responds within 10–50ms on LAN, though some CP20 / CM2 Wi-Fi combinations can take up to 4.3 seconds on login. Allow a 5-second timeout for reliability.
 - **Settle time:** After receiving the first response datagram, wait ~200ms for any additional packets before processing.
 - **Polling interval:** The mobile app polls every ~2 seconds in normal operation. This is sufficient for near-real-time status updates.
 - **Zone name batching:** Request at most 15 zone names per query to avoid oversized response packets.
